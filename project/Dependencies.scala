@@ -16,7 +16,7 @@ object Dependencies {
     // --- FP ---
     val catsEffect = "3.7.1"
     val fs2        = "3.16.0"
-    val fs2Kafka   = "4.2.1"
+    val fs2Kafka   = "4.3.0"
     // 3.4.x is built against Scala 3.9 and breaks the 3.3 LTS cross-build.
     val iron            = "3.3.2"
     val uuidGenerator   = "5.2.0"
@@ -36,8 +36,8 @@ object Dependencies {
     val bouncycastle     = "1.87"
     val password4j       = "1.8.4"
     val auth0            = "4.6.2"
-    val nimbusJoseJwt    = "10.10"
-    val nimbusOauth2Oidc = "11.39"
+    val nimbusJoseJwt    = "10.11"
+    val nimbusOauth2Oidc = "11.39.1"
     val vault            = "5.1.0"
 
     // --- Logging ---
