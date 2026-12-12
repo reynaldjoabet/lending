@@ -6,8 +6,7 @@ object Dependencies {
 
     // --- HTTP ---
     val http4s = "0.23.39"
-    // 4.1.x is built against Scala 3.9 and breaks the 3.3 LTS cross-build.
-    val sttp4 = "4.0.27"
+    val sttp4 = "4.1.6"
 
     // --- JSON ---
     val jsoniter = "2.43.0"
@@ -17,8 +16,7 @@ object Dependencies {
     val catsEffect = "3.7.1"
     val fs2        = "3.16.0"
     val fs2Kafka   = "4.3.0"
-    // 3.4.x is built against Scala 3.9 and breaks the 3.3 LTS cross-build.
-    val iron            = "3.3.2"
+    val iron            = "3.4.1"
     val uuidGenerator   = "5.2.0"
     val hedgehog        = "0.15.1"
     val scalacheck      = "1.20.0"
