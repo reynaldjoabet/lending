@@ -6,16 +6,16 @@ object Dependencies {
 
     // --- HTTP ---
     val http4s = "0.23.39"
-    val sttp4 = "4.1.6"
+    val sttp4  = "4.1.6"
 
     // --- JSON ---
     val jsoniter = "2.43.0"
     val circe    = "0.14.17"
 
     // --- FP ---
-    val catsEffect = "3.7.1"
-    val fs2        = "3.16.0"
-    val fs2Kafka   = "4.3.0"
+    val catsEffect      = "3.7.1"
+    val fs2             = "3.16.0"
+    val fs2Kafka        = "4.3.0"
     val iron            = "3.4.1"
     val uuidGenerator   = "5.2.0"
     val hedgehog        = "0.15.1"
