@@ -1,25 +1,49 @@
 package lending.db
 
+import java.time.{Instant, OffsetDateTime, ZoneOffset}
+
 import cats.effect.*
 import cats.syntax.all.*
 
+import lending.db.RowCounts.*
 import lending.domain.*
 import skunk.*
 import skunk.implicits.*
 
 trait BadDeals[F[_]] {
 
-  def upsert(d: BadDeal): F[BadDeal]
-  def listByStage(stage: BadDealStage): F[List[BadDeal]]
+  /**
+    * None when the loan already has a bad deal, which stays as it is.
+    */
+  def create(d: BadDeal): F[Option[BadDeal]]
+
+  /**
+    * At most `limit` eligible deals with their loans, the first flagged first.
+    */
+  def listEligible(limit: Int): F[List[(BadDeal, Loan)]]
+
   def findForLoan(loanId: LoanId): F[Option[BadDeal]]
 
-  def updateStage(
+  /**
+    * Moves the deal from eligible to listed. False when another run was first: only the caller that
+    * gets true may offer the loan for sale.
+    */
+  def claim(id: BadDealId, at: Instant): F[Boolean]
+
+  /**
+    * Undoes [[claim]], for a loan that couldn't be offered.
+    */
+  def release(id: BadDealId): F[Unit]
+
+  /**
+    * Records the sale on the deal and on its loan, together.
+    */
+  def settle(
       id: BadDealId,
-      stage: BadDealStage,
-      discountBps: Option[Int],
-      proceeds: Option[PositiveAmount],
-      buyerRef: Option[String],
-      at: java.time.Instant
+      discountBps: Int,
+      proceeds: PositiveAmount,
+      buyerRef: String,
+      at: Instant
   ): F[Unit]
 
 }
@@ -29,96 +53,104 @@ object BadDeals {
   import Codecs.{
     badDeal as bdC,
     badDealId as bdIdC,
-    badDealStage as stageC,
+    loan as loanC,
     loanId as loanIdC,
     positiveAmount
   }
-  import skunk.codec.all.{int4, timestamptz, varchar}
+  import skunk.codec.all.{int4, int8, timestamptz, varchar}
 
   def make[F[_]: Concurrent](pool: Resource[F, Session[F]]): BadDeals[F] =
     new BadDeals[F] {
 
-      def upsert(d: BadDeal): F[BadDeal] =
-        pool.use(_.prepare(Q.upsert).flatMap(_.unique(d)))
+      def create(d: BadDeal): F[Option[BadDeal]] =
+        pool.use(_.prepare(Q.insert).flatMap(_.option(d)))
 
-      def listByStage(stage: BadDealStage): F[List[BadDeal]] =
+      def listEligible(limit: Int): F[List[(BadDeal, Loan)]] =
         pool.use(
-          _.prepare(Q.byStage).flatMap(_.stream(stage, 64).compile.toList)
+          _.prepare(Q.eligible).flatMap(_.stream(limit.toLong, 64).compile.toList)
         )
 
       def findForLoan(loanId: LoanId): F[Option[BadDeal]] =
         pool.use(_.prepare(Q.byLoan).flatMap(_.option(loanId)))
 
-      def updateStage(
-          id: BadDealId,
-          stage: BadDealStage,
-          discountBps: Option[Int],
-          proceeds: Option[PositiveAmount],
-          buyerRef: Option[String],
-          at: java.time.Instant
-      ): F[Unit] = {
-        val ts     = at.atOffset(java.time.ZoneOffset.UTC)
-        val listed = if (stage == BadDealStage.Listed) Some(ts) else None
-        val sold   = if (stage == BadDealStage.Sold) Some(ts) else None
+      def claim(id: BadDealId, at: Instant): F[Boolean] =
         pool
-          .use(
-            _.prepare(Q.updateStage).flatMap(
-              _.execute(
-                (stage, discountBps, proceeds, buyerRef, listed, sold, id)
-              )
-            )
-          )
-          .void
-      }
+          .use(_.prepare(Q.claim).flatMap(_.execute((at.atOffset(ZoneOffset.UTC), id))))
+          .changedOneRow
+
+      def release(id: BadDealId): F[Unit] =
+        pool.use(_.prepare(Q.release).flatMap(_.execute(id))).expectOneRow
+
+      def settle(
+          id: BadDealId,
+          discountBps: Int,
+          proceeds: PositiveAmount,
+          buyerRef: String,
+          at: Instant
+      ): F[Unit] =
+        pool.use { s =>
+          s.transaction.use { _ =>
+            for {
+              _ <- s
+                     .prepare(Q.settle)
+                     .flatMap(
+                       _.execute(
+                         (discountBps, proceeds, buyerRef, at.atOffset(ZoneOffset.UTC), id)
+                       )
+                     )
+                     .expectOneRow
+              _ <- s.prepare(Q.loanSold).flatMap(_.execute(id)).expectOneRow
+            } yield ()
+          }
+        }
     }
 
   private object Q {
 
-    val upsert: Query[BadDeal, BadDeal] =
+    val insert: Query[BadDeal, BadDeal] =
       sql"""INSERT INTO bad_deals (id, loan_id, stage, discount_bps, sale_proceeds_minor,
                                     buyer_ref, flagged_at, listed_at, sold_at)
-            VALUES $bdC
-            ON CONFLICT (loan_id) DO UPDATE
-              SET stage = EXCLUDED.stage,
-                  discount_bps = EXCLUDED.discount_bps,
-                  sale_proceeds_minor = EXCLUDED.sale_proceeds_minor,
-                  buyer_ref = EXCLUDED.buyer_ref,
-                  listed_at = COALESCE(bad_deals.listed_at, EXCLUDED.listed_at),
-                  sold_at   = COALESCE(bad_deals.sold_at,   EXCLUDED.sold_at)
+            VALUES ($bdC)
+            ON CONFLICT (loan_id) DO NOTHING
             RETURNING id, loan_id, stage, discount_bps, sale_proceeds_minor,
                       buyer_ref, flagged_at, listed_at, sold_at""".query(bdC)
 
-    val byStage: Query[BadDealStage, BadDeal] =
-      sql"""SELECT id, loan_id, stage, discount_bps, sale_proceeds_minor,
-                   buyer_ref, flagged_at, listed_at, sold_at
-            FROM bad_deals WHERE stage = $stageC ORDER BY flagged_at""".query(
-        bdC
-      )
+    val eligible: Query[Long, (BadDeal, Loan)] =
+      sql"""SELECT d.id, d.loan_id, d.stage, d.discount_bps, d.sale_proceeds_minor,
+                   d.buyer_ref, d.flagged_at, d.listed_at, d.sold_at,
+                   l.id, l.application_id, l.business_id, l.principal_minor, l.currency,
+                   l.term_months, l.apr_bps, l.status, l.outstanding_minor,
+                   l.disbursed_at, l.consecutive_delinquent
+            FROM bad_deals d
+            JOIN loans l ON l.id = d.loan_id
+            WHERE d.stage = 'eligible'
+            ORDER BY d.flagged_at, d.id LIMIT $int8""".query(bdC *: loanC)
 
     val byLoan: Query[LoanId, BadDeal] =
       sql"""SELECT id, loan_id, stage, discount_bps, sale_proceeds_minor,
                    buyer_ref, flagged_at, listed_at, sold_at
             FROM bad_deals WHERE loan_id = $loanIdC""".query(bdC)
 
-    val updateStage: Command[
-      (
-          BadDealStage,
-          Option[Int],
-          Option[PositiveAmount],
-          Option[String],
-          Option[java.time.OffsetDateTime],
-          Option[java.time.OffsetDateTime],
-          BadDealId
-      )
-    ] =
+    val claim: Command[(OffsetDateTime, BadDealId)] =
+      sql"""UPDATE bad_deals SET stage = 'listed', listed_at = $timestamptz
+            WHERE id = $bdIdC AND stage = 'eligible'""".command
+
+    val release: Command[BadDealId] =
+      sql"""UPDATE bad_deals SET stage = 'eligible', listed_at = NULL
+            WHERE id = $bdIdC AND stage = 'listed'""".command
+
+    val settle: Command[(Int, PositiveAmount, String, OffsetDateTime, BadDealId)] =
       sql"""UPDATE bad_deals
-            SET stage = $stageC,
-                discount_bps = ${int4.opt},
-                sale_proceeds_minor = ${positiveAmount.opt},
-                buyer_ref = ${varchar(128).opt},
-                listed_at = COALESCE(${timestamptz.opt}, listed_at),
-                sold_at   = COALESCE(${timestamptz.opt}, sold_at)
-            WHERE id = $bdIdC""".command
+            SET stage = 'sold',
+                discount_bps = $int4,
+                sale_proceeds_minor = $positiveAmount,
+                buyer_ref = ${varchar(128)},
+                sold_at = $timestamptz
+            WHERE id = $bdIdC AND stage = 'listed'""".command
+
+    val loanSold: Command[BadDealId] =
+      sql"""UPDATE loans SET status = 'sold'
+            WHERE id = (SELECT loan_id FROM bad_deals WHERE id = $bdIdC)""".command
 
   }
 

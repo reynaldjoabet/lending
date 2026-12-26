@@ -9,7 +9,7 @@ import io.circe.parser.parse as parseJson
 import io.circe.syntax.*
 import skunk.*
 import skunk.codec.all.*
-import org.typelevel.twiddles.syntax.*
+import skunk.data.Type
 import io.github.iltotore.iron.circe.given
 import io.github.iltotore.iron.constraint.all.*
 import lending.db.IronCodecs.*
@@ -201,326 +201,60 @@ object Codecs {
   private val instant: Codec[java.time.Instant] =
     timestamptz.imap(_.toInstant)(_.atOffset(ZoneOffset.UTC))
 
-  /**
-    * ScoringInputs persists as JSONB.
-    */
   given Encoder[ScoringInputs] = deriveEncoder
   given Decoder[ScoringInputs] = deriveDecoder
 
   val scoringInputs: Codec[ScoringInputs] =
-    skunk.codec.all.text.eimap[ScoringInputs] { s =>
-      parseJson(s).flatMap(_.as[ScoringInputs]).left.map(_.getMessage)
-    }(in => in.asJson.noSpaces)
+    Codec.simple(
+      _.asJson.noSpaces,
+      parseJson(_).flatMap(_.as[ScoringInputs]).left.map(_.getMessage),
+      // Not `text`: PostgreSQL refuses a text parameter for a jsonb column.
+      Type.jsonb
+    )
 
   // ---- aggregates ----
-  // skunk 1.x's `*:` chain produces right-nested Tuple2 pairs `(A, (B, (C, ...)))`.
-  // Case class Mirrors are flat tuples `(A, B, C, ...)`, so `.to[T]` cannot derive
-  // an Iso for >2 fields here. We bridge with explicit `imap` and nested destructuring.
+  // Column order here is the order of the case class's fields, and of the columns in every
+  // SELECT, INSERT and RETURNING list.
 
   val user: Codec[User] =
     (userId *: email *: phone *: passwordHash *: fullName *: role *: ssnHash.opt *: ssnLast4.opt *:
-      date.opt *: kycStatus *: instant).imap {
-      case (id, (em, (ph, (pw, (fn, (rl, (sh, (sl, (dob, (kyc, ca)))))))))) =>
-        User(id, em, ph, pw, fn, rl, sh, sl, dob, kyc, ca)
-    }(u =>
-      (
-        u.id,
-        (
-          u.email,
-          (
-            u.phone,
-            (
-              u.passwordHash,
-              (
-                u.fullName,
-                (
-                  u.role,
-                  (
-                    u.ssnHash,
-                    (u.ssnLast4, (u.dateOfBirth, (u.kycStatus, u.createdAt)))
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+      date.opt *: kycStatus *: instant).to[User]
 
   val business: Codec[Business] =
     (businessId *: userId *: businessName *: ein *: varchar(64) *: date *:
-      positiveAmount *: positiveAmount *: instant).imap {
-      case (id, (own, (nm, (en, (ind, (fd, (ar, (mr, ca)))))))) =>
-        Business(id, own, nm, en, ind, fd, ar, mr, ca)
-    }(b =>
-      (
-        b.id,
-        (
-          b.ownerUserId,
-          (
-            b.name,
-            (
-              b.ein,
-              (
-                b.industry,
-                (
-                  b.foundedOn,
-                  (b.annualRevenueMinor, (b.monthlyRevenueMinor, b.createdAt))
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+      positiveAmount *: positiveAmount *: instant).to[Business]
 
   val linkedAccount: Codec[LinkedAccount] =
     (linkedAccountId *: businessId *: plaidItemId *: routingNumber *: last4 *: fullName *: instant)
-      .imap { case (id, (bid, (pid, (rn, (l4, (hn, at)))))) =>
-        LinkedAccount(id, bid, pid, rn, l4, hn, at)
-      }(a =>
-        (
-          a.id,
-          (
-            a.businessId,
-            (
-              a.plaidItemId,
-              (a.routingNumber, (a.last4, (a.holderName, a.addedAt)))
-            )
-          )
-        )
-      )
+      .to[LinkedAccount]
 
   val loanApplication: Codec[LoanApplication] =
     (applicationId *: businessId *: positiveAmount *: currency *: termMonths *: body *:
       applicationStatus *: scoreId.opt *: positiveAmount.opt *: termMonths.opt *: aprBps.opt *:
-      body.opt *: instant *: instant.opt).imap {
-      case (
-            id,
-            (
-              bid,
-              (
-                ra,
-                (
-                  cur,
-                  (rtm, (pur, (st, (sid, (pa, (ptm, (pab, (dr, (sa, da)))))))))
-                )
-              )
-            )
-          ) =>
-        LoanApplication(
-          id,
-          bid,
-          ra,
-          cur,
-          rtm,
-          pur,
-          st,
-          sid,
-          pa,
-          ptm,
-          pab,
-          dr,
-          sa,
-          da
-        )
-    }(a =>
-      (
-        a.id,
-        (
-          a.businessId,
-          (
-            a.requestedAmount,
-            (
-              a.currency,
-              (
-                a.requestedTermMonths,
-                (
-                  a.purpose,
-                  (
-                    a.status,
-                    (
-                      a.scoreId,
-                      (
-                        a.pricedAmount,
-                        (
-                          a.pricedTermMonths,
-                          (
-                            a.pricedAprBps,
-                            (a.declinedReason, (a.submittedAt, a.decidedAt))
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+      body.opt *: instant *: instant.opt).to[LoanApplication]
 
   val scoringResult: Codec[ScoringResult] =
     (scoreId *: applicationId *: varchar(64) *: score *: pdBps *: bool *:
-      positiveAmount *: termMonths *: aprBps *: scoringInputs *: instant).imap {
-      case (
-            id,
-            (aid, (mdl, (sc, (pd, (apr, (ra, (rtm, (rab, (inp, sa)))))))))
-          ) =>
-        ScoringResult(id, aid, mdl, sc, pd, apr, ra, rtm, rab, inp, sa)
-    }(r =>
-      (
-        r.id,
-        (
-          r.applicationId,
-          (
-            r.model,
-            (
-              r.score,
-              (
-                r.pdBps,
-                (
-                  r.approve,
-                  (
-                    r.recommendedAmount,
-                    (
-                      r.recommendedTermMonths,
-                      (r.recommendedAprBps, (r.inputs, r.scoredAt))
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+      positiveAmount *: termMonths *: aprBps *: scoringInputs *: instant).to[ScoringResult]
 
   val loanAgreement: Codec[LoanAgreement] =
     (agreementId *: applicationId *: docusignEnvId *: varchar(512) *:
-      instant *: instant.opt *: instant.opt).imap { case (id, (aid, (de, (du, (st, (si, dec)))))) =>
-      LoanAgreement(id, aid, de, du, st, si, dec)
-    }(a =>
-      (
-        a.id,
-        (
-          a.applicationId,
-          (
-            a.docusignEnvelopeId,
-            (a.documentUrl, (a.sentAt, (a.signedAt, a.declinedAt)))
-          )
-        )
-      )
-    )
+      instant *: instant.opt *: instant.opt).to[LoanAgreement]
 
   val loan: Codec[Loan] =
     (loanId *: applicationId *: businessId *: positiveAmount *: currency *: termMonths *: aprBps *:
-      loanStatus *: int8 *: instant *: int4).imap {
-      case (
-            id,
-            (aid, (bid, (pr, (cur, (tm, (apr, (st, (out, (da, cd)))))))))
-          ) =>
-        Loan(id, aid, bid, pr, cur, tm, apr, st, out, da, cd)
-    }(l =>
-      (
-        l.id,
-        (
-          l.applicationId,
-          (
-            l.businessId,
-            (
-              l.principalMinor,
-              (
-                l.currency,
-                (
-                  l.termMonths,
-                  (
-                    l.aprBps,
-                    (
-                      l.status,
-                      (
-                        l.outstandingMinor,
-                        (l.disbursedAt, l.consecutiveDelinquent)
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+      loanStatus *: int8 *: instant *: int4).to[Loan]
 
   val repayment: Codec[RepaymentSchedule] =
     (repaymentId *: loanId *: int4 *: date *: positiveAmount *: positiveAmount *: positiveAmount *:
-      repaymentStatus *: instant.opt *: varchar(128).opt).imap {
-      case (id, (lid, (sq, (dt, (pr, (in_, (tt, (st, (ca, rr))))))))) =>
-        RepaymentSchedule(id, lid, sq, dt, pr, in_, tt, st, ca, rr)
-    }(r =>
-      (
-        r.id,
-        (
-          r.loanId,
-          (
-            r.sequence,
-            (
-              r.dueOn,
-              (
-                r.principalMinor,
-                (
-                  r.interestMinor,
-                  (r.totalMinor, (r.status, (r.capturedAt, r.railRef)))
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+      repaymentStatus *: instant.opt *: varchar(128).opt).to[RepaymentSchedule]
 
   val virtualCard: Codec[VirtualCard] =
     (cardId *: loanId *: cardToken *: last4 *: cardExpiry *: cardStatus *: positiveAmount *: instant)
-      .imap { case (id, (lid, (tk, (l4, (ex, (st, (sl, ia))))))) =>
-        VirtualCard(id, lid, tk, l4, ex, st, sl, ia)
-      }(c =>
-        (
-          c.id,
-          (
-            c.loanId,
-            (
-              c.token,
-              (c.last4, (c.expiry, (c.status, (c.spendLimitMinor, c.issuedAt))))
-            )
-          )
-        )
-      )
+      .to[VirtualCard]
 
   val badDeal: Codec[BadDeal] =
-    (badDealId *: loanId *: badDealStage *: int4.opt *: positiveAmount.opt *: varchar(
-      128
-    ).opt *:
-      instant *: instant.opt *: instant.opt).imap {
-      case (id, (lid, (st, (db, (sp, (br, (fa, (la, sa)))))))) =>
-        BadDeal(id, lid, st, db, sp, br, fa, la, sa)
-    }(d =>
-      (
-        d.id,
-        (
-          d.loanId,
-          (
-            d.stage,
-            (
-              d.discountBps,
-              (
-                d.saleProceedsMinor,
-                (d.buyerRef, (d.flaggedAt, (d.listedAt, d.soldAt)))
-              )
-            )
-          )
-        )
-      )
-    )
+    (badDealId *: loanId *: badDealStage *: int4.opt *: positiveAmount.opt *: varchar(128).opt *:
+      instant *: instant.opt *: instant.opt).to[BadDeal]
 
 }

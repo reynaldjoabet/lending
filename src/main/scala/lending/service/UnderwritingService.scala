@@ -29,14 +29,8 @@ trait UnderwritingService[F[_]] {
 
 object UnderwritingService {
 
-  sealed trait Error
-  object Error {
-
-    case object ApplicationNotFound extends Error
-    case object BusinessNotFound    extends Error
-    case object KycMissing          extends Error
-    case object NoLinkedAccount     extends Error
-
+  enum Error derives CanEqual {
+    case ApplicationNotFound, BusinessNotFound, KycMissing, NoLinkedAccount, AlreadyDecided
   }
 
   def make[F[_]: Concurrent](
@@ -67,11 +61,7 @@ object UnderwritingService {
                         case Nil =>
                           Concurrent[F].pure(Left(Error.NoLinkedAccount))
                         case linked =>
-                          for {
-                            _ <- applications.updateStatus(
-                                   applicationId,
-                                   ApplicationStatus.Underwriting
-                                 )
+                          val decision = for {
                             bureauRpt <- bureau.report(ssnH)
                             flow      <- plaid.cashflowSnapshot(
                                       linked.head.plaidItemId,
@@ -90,24 +80,21 @@ object UnderwritingService {
                                      )
                             scored <- engine.score(applicationId, inputs)
                             priced  = applyPolicy(scored, app)
-                            saved  <- applications.saveScore(priced)
-                            _      <-
-                              if (priced.approve)
-                                applications.applyDecision(
-                                  applicationId,
-                                  saved.id,
-                                  priced.recommendedAmount,
-                                  priced.recommendedTermMonths,
-                                  priced.recommendedAprBps
-                                )
+                            saved  <-
+                              if (priced.approve) applications.approve(priced)
                               else
                                 applications.decline(
-                                  applicationId,
+                                  priced,
                                   Body.assume(
                                     s"Declined by ${priced.model} (PD ${priced.pdBps.value}bps)"
                                   )
                                 )
-                          } yield Right(saved)
+                          } yield saved.toRight(Error.AlreadyDecided)
+
+                          applications.startUnderwriting(applicationId).flatMap {
+                            case true  => decision
+                            case false => Concurrent[F].pure(Left(Error.AlreadyDecided))
+                          }
                       }
                   }
               }
@@ -127,9 +114,10 @@ object UnderwritingService {
       math.min(s.recommendedAmount.value, app.requestedAmount.value)
     val cappedTerm =
       math.min(s.recommendedTermMonths.value, app.requestedTermMonths.value)
+    // The smaller of two valid values is valid.
     s.copy(
-      recommendedAmount = PositiveAmount.applyUnsafe(cappedAmount),
-      recommendedTermMonths = TermMonths.applyUnsafe(cappedTerm)
+      recommendedAmount = PositiveAmount.assume(cappedAmount),
+      recommendedTermMonths = TermMonths.assume(cappedTerm)
     )
   }
 

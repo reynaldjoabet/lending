@@ -14,6 +14,9 @@ import javax.crypto.Mac
 
 trait Onboarding[F[_]] {
 
+  /**
+    * None when there is no such user.
+    */
   def submitKyc(
       userId: UserId,
       fullName: FullName,
@@ -21,7 +24,7 @@ trait Onboarding[F[_]] {
       ssn: Ssn,
       documentImageUrl: String,
       selfieUrl: String
-  ): F[KycStatus]
+  ): F[Option[KycStatus]]
 
   def registerBusiness(
       ownerUserId: UserId,
@@ -65,7 +68,7 @@ object Onboarding {
         ssn: Ssn,
         documentImageUrl: String,
         selfieUrl: String
-    ): F[KycStatus] =
+    ): F[Option[KycStatus]] =
       for {
         hash     <- Sync[F].delay(hmacHex(pepper.value, ssn.value))
         ssnH      = SsnHash.assume(hash)
@@ -83,12 +86,12 @@ object Onboarding {
                    case Kyc.Decision.Rejected(_) => KycStatus.Rejected
                    case Kyc.Decision.Pending(_)  => KycStatus.Pending
                  }
-        _ <- users.updateKyc(userId, status, Some(ssnH), Some(ssnL4), Some(dob))
+        saved <- users.updateKyc(userId, status, Some(ssnH), Some(ssnL4), Some(dob))
         // Warm the bureau cache for the upcoming application; non-blocking on failure.
         _ <-
-          if (status == KycStatus.Approved) bureau.report(ssnH).attempt.void
+          if (saved && status == KycStatus.Approved) bureau.report(ssnH).attempt.void
           else Sync[F].unit
-      } yield status
+      } yield Option.when(saved)(status)
 
     def registerBusiness(
         ownerUserId: UserId,

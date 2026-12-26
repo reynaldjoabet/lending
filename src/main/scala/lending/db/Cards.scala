@@ -3,6 +3,7 @@ package lending.db
 import cats.effect.*
 import cats.syntax.all.*
 
+import lending.db.RowCounts.*
 import lending.domain.*
 import skunk.*
 import skunk.implicits.*
@@ -26,14 +27,14 @@ object Cards {
       def findForLoan(loanId: LoanId): F[Option[VirtualCard]] =
         pool.use(_.prepare(Q.byLoan).flatMap(_.option(loanId)))
       def setStatus(id: CardId, status: CardStatus): F[Unit] =
-        pool.use(_.prepare(Q.setStatus).flatMap(_.execute((status, id)))).void
+        pool.use(_.prepare(Q.setStatus).flatMap(_.execute((status, id)))).expectOneRow
     }
 
   private object Q {
 
     val insert: Query[VirtualCard, VirtualCard] =
       sql"""INSERT INTO virtual_cards (id, loan_id, token, last4, expiry, status, spend_limit, issued_at)
-            VALUES $cardC
+            VALUES ($cardC)
             RETURNING id, loan_id, token, last4, expiry, status, spend_limit, issued_at"""
         .query(cardC)
 

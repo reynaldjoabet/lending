@@ -109,9 +109,9 @@ object Plaid {
           PlaidItemId.assume(
             "plaid_" + Uuids.random().toString.take(20)
           ),
-          RoutingNumber.assume("121000358"),
-          Last4.assume("0001"),
-          FullName.assume("Sandbox Account Holder")
+          RoutingNumber("121000358"),
+          Last4("0001"),
+          FullName("Sandbox Account Holder")
         )
       )
     def cashflowSnapshot(itemId: PlaidItemId, windowDays: Int): F[Cashflow] =
@@ -152,30 +152,30 @@ object ScoringEngine {
         val months   = inputs.monthsInBusiness.min(60)
         val nsfPen   = (inputs.nsfCount12m * 15).min(150)
         val rawScore = (base + months / 2 - nsfPen).max(300).min(850)
-        val s        = Score.applyUnsafe(rawScore)
+        val s        = Score.assume(rawScore)
         // PD heuristic: 1000 - (score-300)*1.5, clipped to 0..10_000 bps.
-        val pdBps = PdBps.applyUnsafe(
+        val pdBps = PdBps.assume(
           (1000.0 - (rawScore - 300) * 1.5).max(0.0).min(10_000.0).toInt
         )
         val approve             = rawScore >= 600 && inputs.nsfCount12m < 3
         val (amount, term, apr) = (rawScore, inputs.monthlyRevenueMinor) match {
           case (s, _) if s >= 740 =>
             (
-              PositiveAmount.applyUnsafe(5_000_000L),
-              TermMonths.applyUnsafe(24),
-              AprBps.applyUnsafe(999)
+              PositiveAmount(5_000_000L),
+              TermMonths(24),
+              AprBps(999)
             ) // $50k, 24m, 9.99%
           case (s, _) if s >= 680 =>
             (
-              PositiveAmount.applyUnsafe(2_500_000L),
-              TermMonths.applyUnsafe(18),
-              AprBps.applyUnsafe(1499)
+              PositiveAmount(2_500_000L),
+              TermMonths(18),
+              AprBps(1499)
             ) // $25k, 18m, 14.99%
           case _ =>
             (
-              PositiveAmount.applyUnsafe(1_000_000L),
-              TermMonths.applyUnsafe(12),
-              AprBps.applyUnsafe(2299)
+              PositiveAmount(1_000_000L),
+              TermMonths(12),
+              AprBps(2299)
             ) // $10k, 12m, 22.99%
         }
         ScoringResult(
@@ -283,7 +283,7 @@ object Mbanq {
             "mbq_" + Uuids.random().toString.take(20)
           ),
           Last4.assume(f"${scala.util.Random.nextInt(10_000)}%04d"),
-          CardExpiry.assume("12/30")
+          CardExpiry("12/30")
         )
       )
     def disburse(
@@ -366,7 +366,7 @@ object CollectionsMarketplace {
         val discount = 7_000 // 70% off principal in bps
         Settlement(
           buyerRef = "agency_" + Uuids.random().toString.take(8),
-          proceeds = PositiveAmount.assume(300_000L),
+          proceeds = PositiveAmount(300_000L),
           discountBps = discount
         )
       }

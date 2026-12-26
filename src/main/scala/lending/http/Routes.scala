@@ -13,9 +13,11 @@ import io.circe.syntax.*
 import org.http4s.*
 import org.http4s.circe.CirceEntityCodec.*
 import org.http4s.dsl.Http4sDsl
+import org.http4s.headers.{`WWW-Authenticate`, Authorization}
 
 final class Routes[F[_]: Concurrent](
     auth: Auth[F],
+    tokens: AccessTokenService[F],
     onboarding: Onboarding[F],
     underwriting: UnderwritingService[F],
     lifecycle: LoanLifecycle[F],
@@ -31,20 +33,6 @@ final class Routes[F[_]: Concurrent](
   // http4s DSL extractors compare Method and Path with ==, which strictEquality rejects without these
   private given CanEqual[Method, Method]     = CanEqual.derived
   private given CanEqual[Uri.Path, Uri.Path] = CanEqual.derived
-
-  private object Principal {
-
-    def unapply(req: Request[F]): Option[UserId] =
-      req.headers
-        .get(org.typelevel.ci.CIString("X-User-Id"))
-        .flatMap(h =>
-          scala.util
-            .Try(UUID.fromString(h.head.value))
-            .toOption
-            .map(UserId.assume)
-        )
-
-  }
 
   private object AppVar {
 
@@ -62,25 +50,61 @@ final class Routes[F[_]: Concurrent](
   private def uuidVar[A](s: String, f: UUID => A): Option[A] =
     scala.util.Try(UUID.fromString(s)).toOption.map(f)
 
+  private def bearerToken(req: Request[F]): Option[String] =
+    req.headers.get[Authorization].map(_.credentials).collect {
+      case Credentials.Token(scheme, token) if scheme.equals(AuthScheme.Bearer) => token
+    }
+
+  /**
+    * Only with a valid access token, which also says who the caller is.
+    */
   private def authed(
       req: Request[F]
   )(body: UserId => F[Response[F]]): F[Response[F]] =
-    Principal.unapply(req) match {
-      case None      => Forbidden()
+    bearerToken(req).flatTraverse(tokens.verify).flatMap {
       case Some(uid) => body(uid)
+      case None      => Unauthorized(`WWW-Authenticate`(Challenge("Bearer", "lending")))
     }
+
+  private def isStaff(u: User): Boolean =
+    u.role == Role.Admin || u.role == Role.BackOffice
 
   private def adminGate(
       req: Request[F]
   )(body: User => F[Response[F]]): F[Response[F]] =
-    Principal.unapply(req) match {
-      case None      => Forbidden()
-      case Some(uid) =>
+    authed(req)(uid =>
+      users.find(uid).flatMap {
+        case Some(u) if isStaff(u) => body(u)
+        case _                     => Forbidden()
+      }
+    )
+
+  /**
+    * Only for the owner. Somebody else's row answers like a missing one, so that nobody can find
+    * out which ids exist.
+    */
+  private def ownerOnly(uid: UserId, owner: F[Option[UserId]])(
+      body: => F[Response[F]]
+  ): F[Response[F]] =
+    owner.flatMap {
+      case Some(o) if o.value.equals(uid.value) => body
+      case _                                    => NotFound()
+    }
+
+  /**
+    * For the owner, and for admins and the back office.
+    */
+  private def ownerOrStaff(uid: UserId, owner: F[Option[UserId]])(
+      body: => F[Response[F]]
+  ): F[Response[F]] =
+    owner.flatMap {
+      case Some(o) if o.value.equals(uid.value) => body
+      case Some(_)                              =>
         users.find(uid).flatMap {
-          case Some(u) if u.role == Role.Admin || u.role == Role.BackOffice =>
-            body(u)
-          case _ => Forbidden()
+          case Some(u) if isStaff(u) => body
+          case _                     => NotFound()
         }
+      case None => NotFound()
     }
 
   val routes: HttpRoutes[F] = HttpRoutes.of[F] {
@@ -105,7 +129,7 @@ final class Routes[F[_]: Concurrent](
         .as[Json.LoginBody]
         .flatMap(b =>
           auth.login(b.email, b.password).flatMap {
-            case Right(u) => Ok(u)
+            case Right(u) => tokens.issue(u.id).flatMap(token => Ok(Json.login(token, u)))
             case Left(_)  => Forbidden(Map("error" -> "invalid").asJson)
           }
         )
@@ -126,7 +150,10 @@ final class Routes[F[_]: Concurrent](
                 b.documentImageUrl,
                 b.selfieUrl
               )
-              .flatMap(s => Accepted(Map("status" -> s.toString.toLowerCase).asJson))
+              .flatMap {
+                case Some(s) => Accepted(Map("status" -> s.toString.toLowerCase).asJson)
+                case None    => Forbidden()
+              }
           )
       )
 
@@ -153,20 +180,22 @@ final class Routes[F[_]: Concurrent](
       authed(req)(uid => businesses.listForOwner(uid).flatMap(Ok(_)))
 
     case req @ POST -> Root / "businesses" / BizVar(bid) / "link-bank" =>
-      authed(req)(_ =>
-        req
-          .as[Json.LinkBankBody]
-          .flatMap(b =>
-            onboarding
-              .linkBankAccount(bid, b.plaidPublicToken)
-              .flatMap(Created(_))
-          )
+      authed(req)(uid =>
+        ownerOnly(uid, businesses.ownerOf(bid)) {
+          req
+            .as[Json.LinkBankBody]
+            .flatMap(b =>
+              onboarding
+                .linkBankAccount(bid, b.plaidPublicToken)
+                .flatMap(Created(_))
+            )
+        }
       )
 
     // ---- applications ----
 
     case req @ POST -> Root / "applications" =>
-      authed(req)(_ =>
+      authed(req)(uid =>
         req.as[Json.ApplyBody].flatMap { b =>
           val a = LoanApplication(
             id = ApplicationId.assume(Uuids.next()),
@@ -184,23 +213,29 @@ final class Routes[F[_]: Concurrent](
             submittedAt = Instant.now(),
             decidedAt = None
           )
-          applications.submit(a).flatMap(Created(_))
+          ownerOnly(uid, businesses.ownerOf(b.businessId))(
+            applications.submit(a).flatMap(Created(_))
+          )
         }
       )
 
     case req @ POST -> Root / "applications" / AppVar(aid) / "underwrite" =>
-      authed(req)(_ =>
-        underwriting.underwrite(aid).flatMap {
-          case Right(s) => Ok(s)
-          case Left(e)  => BadRequest(Map("error" -> e.toString).asJson)
+      authed(req)(uid =>
+        ownerOrStaff(uid, applications.ownerOf(aid)) {
+          underwriting.underwrite(aid).flatMap {
+            case Right(s) => Ok(s)
+            case Left(e)  => BadRequest(Map("error" -> e.toString).asJson)
+          }
         }
       )
 
     case req @ POST -> Root / "applications" / AppVar(aid) / "send-agreement" =>
-      authed(req)(_ =>
-        lifecycle.sendAgreement(aid).flatMap {
-          case Right(a) => Accepted(a)
-          case Left(e)  => BadRequest(Map("error" -> e.toString).asJson)
+      authed(req)(uid =>
+        ownerOrStaff(uid, applications.ownerOf(aid)) {
+          lifecycle.sendAgreement(aid).flatMap {
+            case Right(a) => Accepted(a)
+            case Left(e)  => BadRequest(Map("error" -> e.toString).asJson)
+          }
         }
       )
 
@@ -212,27 +247,17 @@ final class Routes[F[_]: Concurrent](
       }
 
     case req @ GET -> Root / "applications" =>
-      authed(req)(uid =>
-        for {
-          bizs <- businesses.listForOwner(uid)
-          apps <- bizs.flatTraverse(b => applications.listForBusiness(b.id))
-          r    <- Ok(apps)
-        } yield r
-      )
+      authed(req)(uid => applications.listForOwner(uid).flatMap(Ok(_)))
 
     // ---- loans ----
 
     case req @ GET -> Root / "loans" =>
-      authed(req)(uid =>
-        for {
-          bizs <- businesses.listForOwner(uid)
-          ls   <- bizs.flatTraverse(b => loans.listForBusiness(b.id))
-          r    <- Ok(ls)
-        } yield r
-      )
+      authed(req)(uid => loans.listForOwner(uid).flatMap(Ok(_)))
 
     case req @ GET -> Root / "loans" / LoanVar(lid) / "schedule" =>
-      authed(req)(_ => loans.scheduleFor(lid).flatMap(Ok(_)))
+      authed(req)(uid =>
+        ownerOrStaff(uid, loans.ownerOf(lid))(loans.scheduleFor(lid).flatMap(Ok(_)))
+      )
 
     // ---- admin / back-office ----
 

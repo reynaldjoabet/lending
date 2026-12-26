@@ -24,13 +24,8 @@ trait Auth[F[_]] {
 
 object Auth {
 
-  sealed trait Error
-  object Error {
-
-    case object EmailTaken         extends Error
-    case object PasswordTooWeak    extends Error
-    case object InvalidCredentials extends Error
-
+  enum Error derives CanEqual {
+    case EmailTaken, PasswordTooWeak, InvalidCredentials
   }
 
   def make[F[_]: Sync](users: Users[F]): Auth[F] = new Auth[F] {
@@ -65,7 +60,8 @@ object Auth {
                       now
                     )
                 saved <- users.create(u)
-              } yield Right(saved)
+                // None: somebody else took the email since the check above.
+              } yield saved.toRight(Error.EmailTaken)
           }
       }
 

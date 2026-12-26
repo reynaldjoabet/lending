@@ -87,7 +87,7 @@ object PositiveAmount extends RefinedType[Long, Positive] {}
 
 type CurrencyCode = CurrencyCode.T
 object CurrencyCode extends RefinedType[String, Match["^[A-Z]{3}$"]] {
-  val USD: CurrencyCode = CurrencyCode.applyUnsafe("USD")
+  val USD: CurrencyCode = CurrencyCode("USD")
 }
 
 // ---------- Risk & rate ----------

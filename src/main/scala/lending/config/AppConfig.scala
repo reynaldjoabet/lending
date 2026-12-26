@@ -17,7 +17,8 @@ final case class SecretsConfig(ssnPepperSeed: String)
 final case class AppConfig(
     db: DbConfig,
     http: HttpConfig,
-    secrets: SecretsConfig
+    secrets: SecretsConfig,
+    accessToken: AccessTokenConfig
 )
 
 object AppConfig {
@@ -28,6 +29,9 @@ object AppConfig {
       env(name).getOrElse(sys.error(s"missing env var: $name"))
     def int(name: String, default: Int): Int =
       env(name).map(_.toInt).getOrElse(default)
+    // Names the setting, never its value.
+    def valid[A](name: String, value: Either[String, A]): A =
+      value.fold(problem => sys.error(s"env var $name: $problem"), identity)
 
     AppConfig(
       DbConfig(
@@ -39,7 +43,11 @@ object AppConfig {
         int("DB_POOL_MAX", 8)
       ),
       HttpConfig(env("HTTP_HOST").getOrElse("0.0.0.0"), int("HTTP_PORT", 8080)),
-      SecretsConfig(req("SSN_PEPPER_SEED"))
+      SecretsConfig(req("SSN_PEPPER_SEED")),
+      AccessTokenConfig(
+        valid("JWT_SECRET", JwtSecret.either(req("JWT_SECRET"))),
+        valid("JWT_LIFETIME_MINUTES", TokenMinutes.either(int("JWT_LIFETIME_MINUTES", 60)))
+      )
     )
   }
 

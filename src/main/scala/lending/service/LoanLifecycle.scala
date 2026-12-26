@@ -28,14 +28,10 @@ trait LoanLifecycle[F[_]] {
 
 object LoanLifecycle {
 
-  sealed trait Error
-  object Error {
+  enum Error derives CanEqual {
 
-    case object ApplicationNotFound extends Error
-    case object NotApproved         extends Error
-    case object AlreadySigned       extends Error
-    case object NoLinkedAccount     extends Error
-    case object UnknownEnvelope     extends Error
+    case ApplicationNotFound, NotApproved, AlreadySigned, AgreementDeclined, NoLinkedAccount,
+      UnknownEnvelope
 
   }
 
@@ -76,12 +72,10 @@ object LoanLifecycle {
                   signedAt = None,
                   declinedAt = None
                 )
+            // None: another request sent an agreement first. Its envelope is the one that counts;
+            // ours is unknown to us, so signing it does nothing.
             saved <- agreements.create(a)
-            _     <- applications.updateStatus(
-                   applicationId,
-                   ApplicationStatus.AgreementSent
-                 )
-          } yield Right(saved)
+          } yield saved.toRight(Error.NotApproved)
       }
 
     def handleSigned(envelopeId: DocuSignEnvelopeId): F[Either[Error, Loan]] =
@@ -89,28 +83,22 @@ object LoanLifecycle {
         case None                            => Sync[F].pure(Left(Error.UnknownEnvelope))
         case Some(a) if a.signedAt.isDefined =>
           Sync[F].pure(Left(Error.AlreadySigned))
+        case Some(a) if a.declinedAt.isDefined =>
+          Sync[F].pure(Left(Error.AgreementDeclined))
         case Some(a) =>
           applications.find(a.applicationId).flatMap {
             case None      => Sync[F].pure(Left(Error.ApplicationNotFound))
-            case Some(app) =>
-              for {
-                now <- Sync[F].delay(Instant.now())
-                _   <- agreements.markSigned(a.id, now)
-                _   <- applications.updateStatus(
-                       a.applicationId,
-                       ApplicationStatus.AgreementSigned
-                     )
-                out <- disburse(app, now)
-              } yield out
+            case Some(app) => disburse(a, app)
           }
       }
 
     /**
-      * Money-out step: create the loan + schedule, push funds via Mbanq, issue the virtual card.
+      * Money-out step: record the signature, loan and schedule in one transaction, then push funds
+      * via Mbanq and issue the virtual card. Only the call that recorded the signature pays out.
       */
     private def disburse(
-        app: LoanApplication,
-        now: Instant
+        agreement: LoanAgreement,
+        app: LoanApplication
     ): F[Either[Error, Loan]] =
       businesses.linkedAccountsFor(app.businessId).flatMap {
         case Nil         => Sync[F].pure(Left(Error.NoLinkedAccount))
@@ -118,45 +106,50 @@ object LoanLifecycle {
           (app.pricedAmount, app.pricedTermMonths, app.pricedAprBps) match {
             case (Some(amount), Some(term), Some(apr)) =>
               for {
-                loanRow <- Sync[F].pure(
-                             Loan(
-                               id = LoanId.assume(Uuids.next()),
-                               applicationId = app.id,
-                               businessId = app.businessId,
-                               principalMinor = amount,
-                               currency = app.currency,
-                               termMonths = term,
-                               aprBps = apr,
-                               status = LoanStatus.Active,
-                               outstandingMinor = amount.value,
-                               disbursedAt = now,
-                               consecutiveDelinquent = 0
-                             )
-                           )
-                schedule = amortise(loanRow, today = now)
-                saved   <- loans.insert(loanRow, schedule)
-                _       <- mbanq.disburse(linked, amount, s"loan:${loanRow.id.value}")
-                issued  <- mbanq.issueVirtualCard(loanRow.id, amount)
-                _       <- cards.insert(
-                       VirtualCard(
-                         id = CardId.assume(Uuids.next()),
-                         loanId = loanRow.id,
-                         token = issued.token,
-                         last4 = issued.last4,
-                         expiry = issued.expiry,
-                         status = CardStatus.Issued,
-                         spendLimitMinor = amount,
-                         issuedAt = now
+                now <- Sync[F].delay(Instant.now())
+                loan = Loan(
+                         id = LoanId.assume(Uuids.next()),
+                         applicationId = app.id,
+                         businessId = app.businessId,
+                         principalMinor = amount,
+                         currency = app.currency,
+                         termMonths = term,
+                         aprBps = apr,
+                         status = LoanStatus.Active,
+                         outstandingMinor = amount.value,
+                         disbursedAt = now,
+                         consecutiveDelinquent = 0
                        )
-                     )
-                _ <- applications.updateStatus(
-                       app.id,
-                       ApplicationStatus.Disbursed
-                     )
-              } yield Right(saved)
+                saved <- loans.originate(agreement.id, now, loan, amortise(loan, today = now))
+                _     <- saved.traverse_(payOut(_, linked, amount, now))
+              } yield saved.toRight(Error.AlreadySigned)
             case _ => Sync[F].pure(Left(Error.NotApproved))
           }
       }
+
+    private def payOut(
+        loan: Loan,
+        account: LinkedAccount,
+        amount: PositiveAmount,
+        now: Instant
+    ): F[Unit] =
+      for {
+        _      <- mbanq.disburse(account, amount, s"loan:${loan.id.value}")
+        issued <- mbanq.issueVirtualCard(loan.id, amount)
+        _      <- cards.insert(
+               VirtualCard(
+                 id = CardId.assume(Uuids.next()),
+                 loanId = loan.id,
+                 token = issued.token,
+                 last4 = issued.last4,
+                 expiry = issued.expiry,
+                 status = CardStatus.Issued,
+                 spendLimitMinor = amount,
+                 issuedAt = now
+               )
+             )
+        _ <- applications.markDisbursed(loan.applicationId)
+      } yield ()
 
     private def agreementText(b: Business, app: LoanApplication): String =
       s"""Loan agreement between ${b.name.value} and the Lender.

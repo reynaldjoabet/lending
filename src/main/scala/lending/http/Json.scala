@@ -1,6 +1,7 @@
 package lending.http
 
 import lending.domain.*
+import lending.service.AccessToken
 import io.circe.*
 import io.circe.generic.semiauto.*
 import io.github.iltotore.iron.circe.given
@@ -78,6 +79,17 @@ object Json {
   )
 
   given Decoder[SignupBody] = deriveDecoder
+
+  /**
+    * The answer to a login.
+    */
+  def login(token: AccessToken, user: User): io.circe.Json =
+    io.circe.Json.obj(
+      "accessToken" -> io.circe.Json.fromString(token.value),
+      "tokenType"   -> io.circe.Json.fromString("Bearer"),
+      "expiresIn"   -> io.circe.Json.fromLong(token.expiresInSeconds),
+      "user"        -> userEncoder(user)
+    )
 
   final case class LoginBody(email: Email, password: String)
   given Decoder[LoginBody] = deriveDecoder

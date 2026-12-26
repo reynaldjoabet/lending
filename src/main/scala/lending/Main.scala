@@ -7,19 +7,12 @@ import lending.db.*
 import lending.external.*
 import lending.http.Routes
 import lending.service.*
-import org.typelevel.otel4s.metrics.MeterProvider
-import org.typelevel.otel4s.trace.TracerProvider
 import com.comcast.ip4s.*
 import org.http4s.ember.server.EmberServerBuilder
 import org.http4s.server.middleware.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
-import skunk.Session
 
 object Main extends IOApp.Simple {
-
-  // skunk 2.x's Session.Builder asks for providers rather than a Tracer/Meter.
-  private given TracerProvider[IO] = TracerProvider.noop[IO]
-  private given MeterProvider[IO]  = MeterProvider.noop[IO]
 
   def run: IO[Unit] = {
     val logger = Slf4jLogger.getLogger[IO]
@@ -28,11 +21,7 @@ object Main extends IOApp.Simple {
       for {
         cfg <- Resource.eval(AppConfig.load[IO])
 
-        pool <- Session
-                  .Builder[IO]
-                  .pooled(
-                    max = cfg.db.poolMax
-                  )
+        pool <- SessionPool.make(cfg.db)
 
         // ---- repositories ----
         usersR    = Users.make[IO](pool)
@@ -55,6 +44,7 @@ object Main extends IOApp.Simple {
 
         // ---- services ----
         pepper     = Onboarding.derivePepper(cfg.secrets.ssnPepperSeed)
+        tokens     = AccessTokenService[IO](cfg.accessToken)
         authSvc    = Auth.make[IO](usersR)
         onboardSvc = Onboarding
                        .make[IO](usersR, bizR, kyc, bureau, plaid, pepper)
@@ -74,6 +64,7 @@ object Main extends IOApp.Simple {
 
         routes = new Routes[IO](
                    authSvc,
+                   tokens,
                    onboardSvc,
                    underwriting,
                    lifecycle,

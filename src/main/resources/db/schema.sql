@@ -181,7 +181,7 @@ CREATE INDEX IF NOT EXISTS businesses_owner_idx ON businesses (owner_user_id);
 -- Businesses.linkedAccountsFor; FK businesses -> linked_accounts
 CREATE INDEX IF NOT EXISTS linked_accounts_business_idx ON linked_accounts (business_id);
 
--- Applications.listForBusiness (WHERE business_id = ? ORDER BY submitted_at DESC)
+-- Applications.listForOwner (joined to the owner's businesses); FK businesses -> loan_applications
 CREATE INDEX IF NOT EXISTS apps_business_idx ON loan_applications (business_id, submitted_at DESC);
 
 -- FK loan_applications -> scoring_results (cascade on delete)
@@ -190,13 +190,16 @@ CREATE INDEX IF NOT EXISTS scoring_results_application_idx ON scoring_results (a
 -- Agreements.findByApplication; FK loan_applications -> loan_agreements
 CREATE INDEX IF NOT EXISTS loan_agreements_application_idx ON loan_agreements (application_id);
 
--- Loans.listForBusiness; FK businesses -> loans
+-- Loans.listForOwner; FK businesses -> loans
 CREATE INDEX IF NOT EXISTS loans_business_idx ON loans (business_id);
 
--- FK loan_applications -> loans (ON DELETE RESTRICT check)
-CREATE INDEX IF NOT EXISTS loans_application_idx ON loans (application_id);
+-- One loan per application, whatever the code does: a second one would pay out twice.
+-- Fails on a database that already has such a pair, which a person has to look at first.
+-- Also serves the FK loan_applications -> loans (ON DELETE RESTRICT check).
+CREATE UNIQUE INDEX IF NOT EXISTS loans_application_key ON loans (application_id);
+DROP INDEX IF EXISTS loans_application_idx;
 
--- Loans.overdueAsOf (WHERE status = 'scheduled' AND due_on < ?).
+-- Loans.overdueAsOf (WHERE status = 'scheduled' AND due_on < ? ORDER BY due_on, id LIMIT ?).
 -- Partial: paid rows, which become the bulk of the table, are never indexed.
 CREATE INDEX IF NOT EXISTS repayments_due_idx ON repayments (due_on) WHERE status = 'scheduled';
 
@@ -207,7 +210,7 @@ CREATE INDEX IF NOT EXISTS repayments_next_due_idx
 -- Cards.findForLoan (WHERE loan_id = ? ORDER BY issued_at DESC LIMIT 1); FK loans -> virtual_cards
 CREATE INDEX IF NOT EXISTS virtual_cards_loan_idx ON virtual_cards (loan_id, issued_at DESC);
 
--- BadDeals.listByStage (WHERE stage = ? ORDER BY flagged_at)
+-- BadDeals.listEligible (WHERE stage = 'eligible' ORDER BY flagged_at, id LIMIT ?)
 CREATE INDEX IF NOT EXISTS bad_deals_stage_idx ON bad_deals (stage, flagged_at);
 
 -- No query filters on these, and because status is indexed, every status

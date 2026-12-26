@@ -3,6 +3,7 @@ package lending.service
 import java.time.Instant
 
 import cats.effect.*
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 
 import lending.db.{BadDeals, Loans}
@@ -32,6 +33,9 @@ trait BadDealService[F[_]] {
 
 object BadDealService {
 
+  // Every sale takes calls to the marketplace. The next run takes what is left.
+  private inline val MaxPerAuction = 100
+
   final case class Summary(listed: Int, sold: Int, totalProceedsMinor: Long)
 
   def make[F[_]: Sync](
@@ -49,52 +53,63 @@ object BadDealService {
       Sync[F].pure(0)
 
     def auctionEligible(): F[Summary] =
-      badDeals.listByStage(BadDealStage.Eligible).flatMap { eligible =>
-        eligible.foldLeftM[F, Summary](Summary(0, 0, 0L)) { (acc, deal) =>
-          loans.find(deal.loanId).flatMap {
-            case None       => Sync[F].pure(acc)
-            case Some(loan) =>
-              for {
-                listingRef <- marketplace.list(loan)
-                now1       <- Sync[F].delay(Instant.now())
-                _          <- badDeals.updateStage(
-                       deal.id,
-                       BadDealStage.Listed,
-                       None,
-                       None,
-                       None,
-                       now1
-                     )
-                settlement <- marketplace.settleBest(listingRef)
-                now2       <- Sync[F].delay(Instant.now())
-                _          <- badDeals.updateStage(
-                       deal.id,
-                       BadDealStage.Sold,
-                       Some(settlement.discountBps),
-                       Some(settlement.proceeds),
-                       Some(settlement.buyerRef),
-                       now2
-                     )
-                _ <- loans.updateStatus(loan.id, LoanStatus.Sold)
-              } yield Summary(
+      badDeals
+        .listEligible(MaxPerAuction)
+        .flatMap(_.foldLeftM(Summary(0, 0, 0L)) { case (acc, (deal, loan)) =>
+          sell(deal, loan).map(
+            _.fold(acc)(settlement =>
+              Summary(
                 listed = acc.listed + 1,
                 sold = acc.sold + 1,
                 totalProceedsMinor = acc.totalProceedsMinor + settlement.proceeds.value
               )
-          }
-        }
+            )
+          )
+        })
+
+    /**
+      * None when another run is already selling this loan.
+      */
+    private def sell(
+        deal: BadDeal,
+        loan: Loan
+    ): F[Option[CollectionsMarketplace.Settlement]] = {
+      val offerAndSettle =
+        for {
+          // Not offered, so the next run may try again. After this point the loan is on the
+          // market, and a deal that fails stays `Listed` for a person to look at.
+          listingRef <- marketplace.list(loan).guaranteeCase {
+                          case Outcome.Succeeded(_) => Sync[F].unit
+                          case _                    => badDeals.release(deal.id)
+                        }
+          settlement <- marketplace.settleBest(listingRef)
+          soldAt     <- Sync[F].delay(Instant.now())
+          _          <- badDeals.settle(
+                 deal.id,
+                 settlement.discountBps,
+                 settlement.proceeds,
+                 settlement.buyerRef,
+                 soldAt
+               )
+        } yield settlement
+
+      Sync[F].delay(Instant.now()).flatMap(badDeals.claim(deal.id, _)).flatMap {
+        case true  => offerAndSettle.map(_.some)
+        case false => none[CollectionsMarketplace.Settlement].pure[F]
       }
+    }
   }
 
   /**
     * Mark a loan as eligible for sale. Used by the delinquency sweeper above and by manual
-    * back-office actions.
+    * back-office actions. None when the loan already has a bad deal: a sold loan is never sold
+    * again.
     */
-  def markEligible[F[_]: Sync](badDeals: BadDeals[F])(loan: Loan): F[BadDeal] =
+  def markEligible[F[_]: Sync](badDeals: BadDeals[F])(loan: Loan): F[Option[BadDeal]] =
     Sync[F]
       .delay(Instant.now())
       .flatMap(now =>
-        badDeals.upsert(
+        badDeals.create(
           BadDeal(
             id = BadDealId.assume(Uuids.next()),
             loanId = loan.id,
