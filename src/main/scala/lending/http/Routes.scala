@@ -129,8 +129,13 @@ final class Routes[F[_]: Concurrent](
         .as[Json.LoginBody]
         .flatMap(b =>
           auth.login(b.email, b.password).flatMap {
-            case Right(u) => tokens.issue(u.id).flatMap(token => Ok(Json.login(token, u)))
-            case Left(_)  => Forbidden(Map("error" -> "invalid").asJson)
+            case Right(u)                                  => tokens.issue(u.id).flatMap(token => Ok(Json.login(token, u)))
+            case Left(Auth.Error.TooManyAttempts(seconds)) =>
+              TooManyRequests(
+                Map("error" -> "too_many_attempts").asJson,
+                "Retry-After" -> seconds.toString
+              )
+            case Left(_) => Forbidden(Map("error" -> "invalid").asJson)
           }
         )
 

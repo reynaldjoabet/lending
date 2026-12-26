@@ -66,7 +66,7 @@ class RoutesSpec extends DatabaseSuite {
       tokens    = AccessTokenService[IO](config)
     } yield Api(
       Routes[IO](
-        Auth.make(users),
+        Auth.make(users, LoginAttempts.make(db.pool)),
         tokens,
         Onboarding.make(users, businesses, kyc, bureau, plaid, pepper),
         UnderwritingService.make(users, businesses, applications, bureau, plaid, engine),
@@ -257,6 +257,43 @@ class RoutesSpec extends DatabaseSuite {
       _         <- db.run("UPDATE users SET role = 'admin'")
       admin     <- http.as(user, Method.POST, "/admin/bad-deals/auction")
     } yield assertEquals((applicant, admin), (Status.Forbidden, Status.Ok))
+  }
+
+  database.test("after 5 wrong passwords the right one is refused too, until the time is over") {
+    db =>
+      def body(email: String, password: String) =
+        Some(io.circe.Json.obj("email" -> email.asJson, "password" -> password.asJson))
+      val signup = body("new@example.com", "correct-horse-1").map(
+        _.deepMerge(
+          io.circe.Json.obj("phone" -> "+14155550100".asJson, "fullName" -> "New User".asJson)
+        )
+      )
+      for {
+        http <- api(db)
+        _    <- http.send(Method.POST, "/auth/signup", signup)
+        login = (email: String, password: String) =>
+                  http.send(Method.POST, "/auth/login", body(email, password))
+        right    = login("new@example.com", "correct-horse-1")
+        wrong    = login("new@example.com", "wrong-horse-1")
+        first   <- wrong.replicateA(4)
+        reset   <- right
+        second  <- wrong.replicateA(5)
+        refused <- right
+        unknown <- login("nobody@example.com", "wrong-horse-1").replicateA(6)
+        _       <- db.run("UPDATE login_attempts SET ends_at = now()")
+        later   <- right
+      } yield {
+        assert((first ++ second).forall(_.status == Status.Forbidden))
+        assertEquals((reset.status, later.status), (Status.Ok, Status.Ok))
+        assertEquals(refused.status, Status.TooManyRequests)
+        val wait = refused.headers.headers.find(_.name.toString == "Retry-After").map(_.value.toInt)
+        assert(wait.exists(seconds => seconds > 0 && seconds <= 900), wait)
+        // The same answers for an address without an account.
+        assertEquals(
+          unknown.map(_.status),
+          List.fill(5)(Status.Forbidden) :+ Status.TooManyRequests
+        )
+      }
   }
 
 }

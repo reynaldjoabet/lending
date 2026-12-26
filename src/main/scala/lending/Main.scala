@@ -1,5 +1,7 @@
 package lending
 
+import scala.concurrent.duration.*
+
 import cats.effect.*
 
 import lending.config.*
@@ -31,6 +33,7 @@ object Main extends IOApp.Simple {
         agreeR    = Agreements.make[IO](pool)
         cardsR    = Cards.make[IO](pool)
         badDealsR = BadDeals.make[IO](pool)
+        attemptsR = LoginAttempts.make[IO](pool)
 
         // ---- external sandboxes ----
         kyc      <- Resource.eval(Kyc.sandbox[IO])
@@ -45,7 +48,7 @@ object Main extends IOApp.Simple {
         // ---- services ----
         pepper     = Onboarding.derivePepper(cfg.secrets.ssnPepperSeed)
         tokens     = AccessTokenService[IO](cfg.accessToken)
-        authSvc    = Auth.make[IO](usersR)
+        authSvc    = Auth.make[IO](usersR, attemptsR)
         onboardSvc = Onboarding
                        .make[IO](usersR, bizR, kyc, bureau, plaid, pepper)
         underwriting = UnderwritingService
@@ -88,6 +91,13 @@ object Main extends IOApp.Simple {
                     new IllegalArgumentException("bad port")
                   )
                 )
+
+        // One failed round is logged and doesn't end the loop.
+        _ <- attemptsR.deleteExpired.void
+               .handleErrorWith(logger.error(_)("Ended login attempts not deleted"))
+               .andWait(10.minutes)
+               .foreverM
+               .background
 
         _ <- EmberServerBuilder
                .default[IO]

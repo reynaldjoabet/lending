@@ -41,6 +41,14 @@ CREATE TABLE IF NOT EXISTS users (
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
+-- Logins per email address in the current 15 minutes; see lending.db.LoginAttempts.
+-- No reference to users: addresses without an account are counted too.
+CREATE TABLE IF NOT EXISTS login_attempts (
+    email     VARCHAR(254) PRIMARY KEY,
+    attempts  INT          NOT NULL CHECK (attempts > 0),
+    ends_at   TIMESTAMPTZ  NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS businesses (
     id                       UUID PRIMARY KEY DEFAULT uuidv7(),
     owner_user_id            UUID         NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
@@ -174,6 +182,9 @@ CREATE TABLE IF NOT EXISTS bad_deals (
 -- Indexes. Each one serves a query in lending.db.* or a foreign key. An
 -- unindexed FK column makes ON DELETE CASCADE/RESTRICT scan the whole child table.
 -- ---------------------------------------------------------------------------
+
+-- LoginAttempts.deleteExpired (WHERE ends_at <= now() ORDER BY ends_at LIMIT ?)
+CREATE INDEX IF NOT EXISTS login_attempts_ends_idx ON login_attempts (ends_at);
 
 -- Businesses.listForOwner; FK users -> businesses
 CREATE INDEX IF NOT EXISTS businesses_owner_idx ON businesses (owner_user_id);

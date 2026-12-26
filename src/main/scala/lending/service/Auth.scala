@@ -5,7 +5,7 @@ import java.time.Instant
 import cats.effect.*
 import cats.syntax.all.*
 
-import lending.db.Users
+import lending.db.{LoginAttempts, Users}
 import lending.domain.*
 import com.password4j.Password
 
@@ -25,10 +25,13 @@ trait Auth[F[_]] {
 object Auth {
 
   enum Error derives CanEqual {
+
     case EmailTaken, PasswordTooWeak, InvalidCredentials
+    case TooManyAttempts(retryAfterSeconds: Long)
+
   }
 
-  def make[F[_]: Sync](users: Users[F]): Auth[F] = new Auth[F] {
+  def make[F[_]: Sync](users: Users[F], attempts: LoginAttempts[F]): Auth[F] = new Auth[F] {
     def signup(
         email: Email,
         phone: PhoneE164,
@@ -66,10 +69,20 @@ object Auth {
       }
 
     def login(email: Email, password: String): F[Either[Error, User]] =
-      users.findByEmail(email).map {
-        case Some(u) if Password.check(password, u.passwordHash.value).withBcrypt() =>
-          Right(u)
-        case _ => Left(Error.InvalidCredentials)
+      attempts.start(email).flatMap {
+        case LoginAttempts.Result.Refused(seconds) =>
+          Sync[F].pure(Left(Error.TooManyAttempts(seconds)))
+        case LoginAttempts.Result.Allowed =>
+          users.findByEmail(email).flatMap {
+            case None    => Sync[F].pure(Left(Error.InvalidCredentials))
+            case Some(u) =>
+              Sync[F]
+                .delay(Password.check(password, u.passwordHash.value).withBcrypt())
+                .flatMap {
+                  case true  => attempts.clear(email).as(Right(u))
+                  case false => Sync[F].pure(Left(Error.InvalidCredentials))
+                }
+          }
       }
   }
 

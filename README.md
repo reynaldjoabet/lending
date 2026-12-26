@@ -110,6 +110,9 @@ Everything except `/health`, `/auth/*` and `/webhooks/docusign` needs the token
 from login, as `Authorization: Bearer <accessToken>`; without a valid one the
 answer is 401. The role is read from the database for each request.
 
+After 5 logins for one email address within 15 minutes, further ones answer 429
+with `Retry-After` until the 15 minutes end. A successful login resets the count.
+
 Applicants reach only their own businesses, applications and loans; anything else
 answers 404, like an id that doesn't exist. Admins and the back office can also
 underwrite, send agreements and read schedules for others, but only the owner can
@@ -147,6 +150,9 @@ a database of its own, copied from one that `schema.sql` was run on.
 
 - **Taking a token back** — a token works until it expires, also after the
   password changes. There are no refresh tokens: the user logs in again.
+- **Login limit per client** — the limit is per email address, so one client can
+  still try a few passwords on many addresses. Limit logins per IP address in the
+  proxy, which knows the client's real address.
 - **DocuSign webhook decoder + signature verification** — the route exists,
   the parser is `NotImplementedError` in the sandbox.
 - **Delinquency sweeper SQL** — `BadDealService.flagDelinquentLoans` is a
